@@ -1,9 +1,7 @@
-from heapq import nlargest
-from itertools import repeat
-from math import gcd
-from operator import add
 import os
 import sys
+
+_SWAR_CACHE: dict[tuple[int, int], tuple[int, int]] = {}
 
 
 def _resolve_paths() -> tuple[str, str]:
@@ -15,340 +13,231 @@ def _resolve_paths() -> tuple[str, str]:
     raise FileNotFoundError("No .in file found in /input")
 
 
-def _sort_ratio_exact(items: list[tuple[int, int]]) -> list[tuple[int, int]]:
-    # Sort descending by v/w, then repair any float-precision inversions by exact cross-multiplication
-    items.sort(key=lambda x: x[1] / x[0], reverse=True)
-    n = len(items)
-    swapped = True
-    while swapped:
-        swapped = False
-        for i in range(n - 1):
-            w0, v0 = items[i]
-            w1, v1 = items[i + 1]
-            if v0 * w1 < v1 * w0:
-                items[i], items[i + 1] = items[i + 1], items[i]
-                swapped = True
-    return items
-
-
-def _bnb_try(items: list[tuple[int, int]], W: int, node_budget: int) -> int:
-    # Exact integer Dantzig LP upper-bound Branch-and-Bound; returns >= 0 if proven optimal, else -1
-    ordered = _sort_ratio_exact(items)
-    n = len(ordered)
-    ws = [0] * n
-    vs = [0] * n
-    for i, (w, v) in enumerate(ordered):
-        ws[i] = w
-        vs[i] = v
-
-    # Greedy lower bound (also single best item); exact only if all taken items are a contiguous prefix
-    best = 0
-    rem = W
-    prefix_exact = True
-    for i in range(n):
-        wi = ws[i]
-        vi = vs[i]
-        if wi <= rem:
-            rem -= wi
-            best += vi
-            if rem == 0 and prefix_exact:
-                return best
+def _swar_cap(items: list[tuple[int, int]], W: int, max_val: int) -> int:
+    if max_val <= 0:
+        return 0
+    B = max_val.bit_length()
+    S = B + 1
+    if W <= 64:
+        key = (W, B)
+        cached = _SWAR_CACHE.get(key)
+        if cached is None:
+            ones = ((1 << ((W + 1) * S)) - 1) // ((1 << S) - 1)
+            msb = ones << B
+            _SWAR_CACHE[key] = (ones, msb)
         else:
-            prefix_exact = False
-        if vi > best:
-            best = vi
-
-    # Root LP upper bound check
-    rem = W
-    lp_val = 0
-    for i in range(n):
-        wi = ws[i]
-        if wi <= rem:
-            rem -= wi
-            lp_val += vs[i]
-        else:
-            lp_val += (rem * vs[i]) // wi
-            break
-    if best >= lp_val:
-        return best
-
-    suf_v = [0] * (n + 1)
-    acc = 0
-    for i in range(n - 1, -1, -1):
-        acc += vs[i]
-        suf_v[i] = acc
-
-    nodes = 0
-    aborted = False
-
-    def dfs(idx: int, rem_w: int, cur_v: int) -> None:
-        nonlocal best, nodes, aborted
-        if aborted or rem_w <= 0 or idx >= n:
-            if cur_v > best:
-                best = cur_v
-            return
-        if cur_v + suf_v[idx] <= best:
-            return
-        nodes += 1
-        if nodes > node_budget:
-            aborted = True
-            return
-
-        # Compute exact Dantzig integer upper bound from idx onward
-        r = rem_w
-        ub = cur_v
-        j = idx
-        while j < n:
-            wj = ws[j]
-            if wj <= r:
-                r -= wj
-                ub += vs[j]
-                j += 1
-            else:
-                ub += (r * vs[j]) // wj
-                break
-        if ub <= best:
-            return
-        if j == n:
-            if ub > best:
-                best = ub
-            return
-        if r == 0:
-            if ub > best:
-                best = ub
-            return
-
-        wi = ws[idx]
-        vi = vs[idx]
-        if wi <= rem_w:
-            if cur_v + vi > best:
-                best = cur_v + vi
-            dfs(idx + 1, rem_w - wi, cur_v + vi)
-            if aborted:
-                return
-        dfs(idx + 1, rem_w, cur_v)
-
-    dfs(0, W, 0)
-    return -1 if aborted else best
-
-
-def _dp_value(items: list[tuple[int, int]], W: int) -> int:
-    dp = [0]
-    add_fn = add
-    min_fn = min
-    repeat_fn = repeat
-    items.sort(key=lambda x: x[1])
+            ones, msb = cached
+    else:
+        ones = ((1 << ((W + 1) * S)) - 1) // ((1 << S) - 1)
+        msb = ones << B
+    D = 0
     for w, v in items:
-        old_len = len(dp)
-        limit = old_len
-        while limit > 0 and dp[limit - 1] + w > W:
-            limit -= 1
-        if limit <= 0:
+        sh = w * S
+        cand = (D >> sh) + v * (ones >> sh)
+        ge = ((D | msb) - cand) & msb
+        D = cand ^ ((D ^ cand) & (ge - (ge >> B)))
+    return D & ((1 << B) - 1)
+
+
+def _swar_val(items: list[tuple[int, int]], W: int, max_val: int) -> int:
+    if max_val <= 0:
+        return 0
+    B = (W + 1).bit_length()
+    S = B + 1
+    ones = ((1 << ((max_val + 1) * S)) - 1) // ((1 << S) - 1)
+    msb = ones << B
+    D = (W + 1) << (max_val * S)
+    for w, v in items:
+        if v > max_val:
             continue
-        new_len = limit + v
-        if new_len > old_len:
-            dp.extend([W + 1] * (new_len - old_len))
-        if limit == old_len:
-            dp[v:] = map(min_fn, dp[v:], map(add_fn, dp, repeat_fn(w, limit)))
-        else:
-            dp[v:new_len] = map(min_fn, dp[v:new_len], map(add_fn, dp[:limit], repeat_fn(w, limit)))
-        while len(dp) > 1 and dp[-1] > W:
-            dp.pop()
-    return len(dp) - 1
+        sh = v * S
+        sub = ((D >> sh) | msb) - w * (ones >> sh)
+        ok = sub & msb
+        cand = sub & (ok - (ok >> B))
+        ge = ((D | msb) - cand) & msb
+        D = cand ^ ((D ^ cand) & (ge - (ge >> B)))
+    return max_val - (((D & -D).bit_length() - 1) // S)
 
 
-def _dp_capacity(items: list[tuple[int, int]], W: int) -> int:
-    if len(items) > 1:
-        g = gcd(*(w for w, _ in items))
-        if g > 1:
-            W //= g
-            items = [(w // g, v) for w, v in items]
-    items.sort(key=lambda x: x[0])
-    dp = [0]
-    cur_cap = 0
-    add_fn = add
-    max_fn = max
-    repeat_fn = repeat
-    for w, v in items:
-        new_cap = cur_cap + w
-        if new_cap > W:
-            new_cap = W
-        if new_cap > cur_cap:
-            dp.extend([dp[-1]] * (new_cap - cur_cap))
-            cur_cap = new_cap
-        src_len = cur_cap + 1 - w
-        dp[w:] = map(max_fn, dp[w:], map(add_fn, dp[:src_len], repeat_fn(v, src_len)))
-    return dp[-1]
-
-
-def _pareto_subsets(items: list[tuple[int, int]], W: int) -> tuple[list[int], list[int]]:
-    ws = [0]
-    vs = [0]
-    for iw, iv in items:
-        n = len(ws)
-        nws = [0] * (n * 2)
-        nvs = [0] * (n * 2)
-        i = 0
-        j = 0
-        k = 0
-        max_v = -1
-        while i < n and j < n:
-            w1 = ws[i]
-            w2 = ws[j] + iw
-            if w1 < w2:
-                v1 = vs[i]
-                i += 1
-                if v1 > max_v:
-                    nws[k] = w1
-                    nvs[k] = v1
-                    max_v = v1
-                    k += 1
-            elif w2 < w1:
-                if w2 <= W:
-                    v2 = vs[j] + iv
-                    j += 1
-                    if v2 > max_v:
-                        nws[k] = w2
-                        nvs[k] = v2
-                        max_v = v2
-                        k += 1
-                else:
-                    j = n
-            else:
-                v1 = vs[i]
-                i += 1
-                v2 = vs[j] + iv
-                j += 1
-                v_best = v1 if v1 >= v2 else v2
-                if v_best > max_v:
-                    nws[k] = w1
-                    nvs[k] = v_best
-                    max_v = v_best
-                    k += 1
-        while i < n:
-            v1 = vs[i]
-            if v1 > max_v:
-                nws[k] = ws[i]
-                nvs[k] = v1
-                max_v = v1
-                k += 1
-            i += 1
-        while j < n:
-            w2 = ws[j] + iw
-            if w2 > W:
-                break
-            v2 = vs[j] + iv
-            if v2 > max_v:
-                nws[k] = w2
-                nvs[k] = v2
-                max_v = v2
-                k += 1
-            j += 1
-        del nws[k:]
-        del nvs[k:]
-        ws = nws
-        vs = nvs
-    return ws, vs
-
-
-def _mitm(items: list[tuple[int, int]], W: int) -> int:
+def _mitm(items: list[tuple[int, int]], W: int, total_v: int) -> int:
+    S = total_v.bit_length() or 1
+    sh = S + 1
+    mask = (1 << S) - 1
+    bit_L = 1 << S
     mid = len(items) >> 1
-    lw, lv = _pareto_subsets(items[:mid], W)
-    rw, rv = _pareto_subsets(items[mid:], W)
+
+    R = [0]
+    for w, v in items[:mid]:
+        p = (w << sh) | v
+        R.extend(list(map(p.__add__, R)))
+        R.sort()
+
+    L = [(W << sh) | bit_L]
+    for w, v in items[mid:]:
+        d = v - (w << sh)
+        L.extend(list(map(d.__add__, L)))
+        L.sort()
+
+    R.extend(L)
+    R.sort()
+
     best = 0
-    j = len(rw) - 1
-    for i, w in enumerate(lw):
-        while j >= 0 and w + rw[j] > W:
-            j -= 1
-        if j < 0:
-            break
-        cand = lv[i] + rv[j]
-        if cand > best:
-            best = cand
+    max_rv = -(total_v + 1)
+    for x in R:
+        if x & bit_L:
+            cand = max_rv + (x & mask)
+            if cand > best:
+                best = cand
+        else:
+            v = x & mask
+            if v > max_rv:
+                max_rv = v
     return best
 
 
-def _solve_case(items: list[tuple[int, int]], W: int, total_w: int, total_v: int) -> int:
+def _dispatch(items: list[tuple[int, int]], W: int, total_v: int, max_v: int) -> int:
     n = len(items)
-    if n == 0 or W <= 0:
-        return 0
-    if total_w <= W:
-        return total_v
     if n == 1:
         return items[0][1]
+    if n == 2:
+        v0, v1 = items[0][1], items[1][1]
+        return v0 if v0 >= v1 else v1
+    if n == 3:
+        (w0, v0), (w1, v1), (w2, v2) = items
+        b = v0 if v0 >= v1 else v1
+        if v2 > b:
+            b = v2
+        if w0 + w1 <= W and v0 + v1 > b:
+            b = v0 + v1
+        if w0 + w2 <= W and v0 + v2 > b:
+            b = v0 + v2
+        if w1 + w2 <= W and v1 + v2 > b:
+            b = v1 + v2
+        return b
 
-    # Exact weight-bucket pruning when W is small
-    if W <= 10000 and n > 64:
-        buckets: dict[int, list[int]] = {}
-        for w, v in items:
-            lst = buckets.get(w)
-            if lst is None:
-                buckets[w] = [v]
-            else:
-                lst.append(v)
-        pruned: list[tuple[int, int]] = []
-        tw = 0
-        tv = 0
-        for w, lst in buckets.items():
-            cap_cnt = W // w
-            if len(lst) > cap_cnt:
-                lst = nlargest(cap_cnt, lst)
-            for v in lst:
-                pruned.append((w, v))
-                tw += w
-                tv += v
-        items = pruned
-        n = len(items)
-        total_w = tw
-        total_v = tv
-        if total_w <= W:
-            return total_v
-
-    # Exact value-bucket pruning when values are tiny
-    if n > 64:
-        max_v = max(v for _, v in items)
-        if max_v <= 64:
-            vbuckets: dict[int, list[int]] = {}
-            for w, v in items:
-                lst = vbuckets.get(v)
-                if lst is None:
-                    vbuckets[v] = [w]
-                else:
-                    lst.append(w)
-            pruned_v: list[tuple[int, int]] = []
-            tw = 0
-            tv = 0
-            for v, lst in vbuckets.items():
-                lst.sort()
-                acc = 0
-                for w in lst:
-                    acc += w
-                    if acc > W:
-                        break
-                    pruned_v.append((w, v))
-                    tw += w
-                    tv += v
-            items = pruned_v
-            n = len(items)
-            total_w = tw
-            total_v = tv
-            if total_w <= W:
-                return total_v
-
-    cap_work = n * W
-    val_work = n * total_v
-    # Try fast exact Branch-and-Bound before heavy DP/MITM on non-tiny cases
-    if n > 8 and (cap_work > 5000 and val_work > 5000):
-        bnb_ans = _bnb_try(items, W, 1500)
-        if bnb_ans >= 0:
-            return bnb_ans
+    cap_bits = n * (W + 1) * (max_v.bit_length() + 1)
+    val_bits = n * (max_v + 1) * ((W + 1).bit_length() + 1)
     if n <= 30:
-        mitm_work = 1 << ((n + 1) >> 1)
-        if mitm_work <= cap_work and mitm_work <= val_work:
-            return _mitm(items, W)
-    if val_work <= cap_work:
-        return _dp_value(items, W)
-    return _dp_capacity(items, W)
+        mitm_cost = (1 << ((n + 1) >> 1)) * 1200
+        if mitm_cost < cap_bits and mitm_cost < val_bits:
+            return _mitm(items, W, total_v)
+    if val_bits < cap_bits:
+        return _swar_val(items, W, max_v)
+    return _swar_cap(items, W, max_v)
+
+
+def _solve(items: list[tuple[int, int]], W: int, total_w: int, total_v: int) -> int:
+    if total_w <= W:
+        return total_v
+    n = len(items)
+    if n <= 3 or (n <= 16 and W <= 64):
+        if n <= 3:
+            return _dispatch(items, W, total_v, total_v)
+        return _swar_cap(items, W, total_v)
+    if n <= 10:
+        return _dispatch(items, W, total_v, total_v)
+
+    keyed = [(-v / w, w, v) for w, v in items]
+    keyed.sort()
+    w_bar = 0
+    v_bar = 0
+    s = 0
+    while s < n:
+        _, w, v = keyed[s]
+        if w_bar + w <= W:
+            w_bar += w
+            v_bar += v
+            s += 1
+        else:
+            break
+    if s == n:
+        return v_bar
+
+    _, ws_b, vs_b = keyed[s]
+    c = W - w_bar
+
+    # Feasible lower bound L: greedy fill from s+1 plus 1-swap around break item s
+    L = v_bar
+    rem = c
+    for i in range(s + 1, n):
+        _, wi, vi = keyed[i]
+        if wi <= rem:
+            rem -= wi
+            L += vi
+            if rem == 0:
+                break
+    need = ws_b - c
+    lo_k = s - 6 if s > 6 else 0
+    hi_i = s + 20 if s + 20 < n else n
+    for k in range(lo_k, s):
+        _, wk, vk = keyed[k]
+        if wk >= need:
+            rem2 = wk - need
+            cand = v_bar - vk + vs_b
+            for i in range(s + 1, hi_i):
+                _, wi, vi = keyed[i]
+                if wi <= rem2:
+                    rem2 -= wi
+                    cand += vi
+            if cand > L:
+                L = cand
+
+    # Exact integer Lagrangian upper bound immune to float ratio ties
+    Z_num = vs_b * W
+    ds = [0] * n
+    for i, (_, w, v) in enumerate(keyed):
+        if v > L:
+            L = v
+        d = v * ws_b - vs_b * w
+        ds[i] = d
+        if d > 0:
+            Z_num += d
+    U_LP = Z_num // ws_b
+    if L >= U_LP:
+        return L
+
+    thresh = Z_num - (L + 1) * ws_b
+    fixed_w = 0
+    fixed_v = 0
+    core: list[tuple[int, int]] = []
+    core_w = 0
+    core_v = 0
+    for d, (_, w, v) in zip(ds, keyed):
+        if d > thresh:
+            fixed_w += w
+            fixed_v += v
+        elif -d <= thresh:
+            core.append((w, v))
+            core_w += w
+            core_v += v
+
+    rem_W = W - fixed_w
+    if rem_W < 0:
+        return L
+    if not core or rem_W == 0:
+        return fixed_v if fixed_v > L else L
+    if core_w > rem_W:
+        ncore: list[tuple[int, int]] = []
+        cw = 0
+        cv = 0
+        for w, v in core:
+            if w <= rem_W:
+                ncore.append((w, v))
+                cw += w
+                cv += v
+        core, core_w, core_v = ncore, cw, cv
+    if not core:
+        return fixed_v if fixed_v > L else L
+    if core_w <= rem_W:
+        ans = fixed_v + core_v
+        return ans if ans > L else L
+
+    U_core = U_LP - fixed_v
+    if U_core <= L - fixed_v:
+        return L
+    max_v = core_v if core_v < U_core else U_core
+    ans = fixed_v + _dispatch(core, rem_W, core_v, max_v)
+    return ans if ans > L else L
 
 
 def main() -> None:
@@ -358,7 +247,9 @@ def main() -> None:
     T = nums[0]
     idx = 1
     out = ["0"] * T
-    solve = _solve_case
+    solve = _solve
+    swar_cap = _swar_cap
+
     for t in range(T):
         N = nums[idx]
         W = nums[idx + 1]
@@ -367,26 +258,81 @@ def main() -> None:
             idx += 2 * N
             continue
         end = idx + 2 * N
+        if N <= 16 and W <= 64:
+            items: list[tuple[int, int]] = []
+            tw = 0
+            tv = 0
+            for p in range(idx, end, 2):
+                w = nums[p]
+                v = nums[p + 1]
+                if w <= W and v:
+                    items.append((w, v))
+                    tw += w
+                    tv += v
+            idx = end
+            if not items:
+                continue
+            if tw <= W:
+                out[t] = str(tv)
+                continue
+            n = len(items)
+            if n == 1:
+                out[t] = str(items[0][1])
+            elif n == 2:
+                v0, v1 = items[0][1], items[1][1]
+                out[t] = str(v0 if v0 >= v1 else v1)
+            else:
+                out[t] = str(swar_cap(items, W, tv))
+            continue
+
         ws = nums[idx:end:2]
         vs = nums[idx + 1:end:2]
         idx = end
-        # Fast-path all-fit check in C-speed sum before building filtered item tuples
-        if sum(ws) <= W:
+        sum_w = sum(ws)
+        if sum_w <= W:
             out[t] = str(sum(vs))
             continue
-        items = [(w, v) for w, v in zip(ws, vs) if 0 < v and w <= W]
-        if items:
+
+        if W <= 128 and N > 256:
+            buckets: list[list[int]] = [[] for _ in range(W + 1)]
+            for w, v in zip(ws, vs):
+                if w <= W and v:
+                    buckets[w].append(v)
+            items = []
             tw = 0
             tv = 0
-            for w, v in items:
-                tw += w
-                tv += v
+            for w in range(1, W + 1):
+                b = buckets[w]
+                if b:
+                    cap = W // w
+                    if len(b) > cap:
+                        b.sort(reverse=True)
+                        b = b[:cap]
+                    for v in b:
+                        items.append((w, v))
+                        tw += w
+                        tv += v
+            if items:
+                out[t] = str(solve(items, W, tw, tv))
+            continue
+
+        items = [(w, v) for w, v in zip(ws, vs) if w <= W and v]
+        if len(items) == N:
+            out[t] = str(solve(items, W, sum_w, sum(vs)))
+        elif items:
+            tw, tv = map(sum, zip(*items))
             out[t] = str(solve(items, W, tw, tv))
-    out_dir = os.path.dirname(out_path)
-    if out_dir:
-        os.makedirs(out_dir, exist_ok=True)
-    with open(out_path, "wb") as f:
-        f.write(("\n".join(out) + "\n").encode("ascii"))
+
+    data = ("\n".join(out) + "\n").encode("ascii")
+    try:
+        with open(out_path, "wb") as f:
+            f.write(data)
+    except FileNotFoundError:
+        out_dir = os.path.dirname(out_path)
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+        with open(out_path, "wb") as f:
+            f.write(data)
 
 
 if __name__ == "__main__":
