@@ -1,37 +1,23 @@
 import os
 import sys
 
-_SWAR_CACHE: dict[tuple[int, int], tuple[int, int]] = {}
+_SC = {}
 
 
-def _resolve_paths() -> tuple[str, str]:
-    if len(sys.argv) == 3:
-        return sys.argv[1], sys.argv[2]
-    for name in os.listdir("/input"):
-        if name.endswith(".in"):
-            return f"/input/{name}", f"/output/{name[:-3]}.out"
-    raise FileNotFoundError("No .in file found in /input")
-
-
-def _swar_cap(items: list[tuple[int, int]], W: int, max_val: int) -> int:
-    if max_val <= 0:
-        return 0
-    B = max_val.bit_length()
+def _swar_cap(items, W, mv):
+    B = mv.bit_length()
     S = B + 1
     if W <= 64:
-        key = (W, B)
-        cached = _SWAR_CACHE.get(key)
-        if cached is None:
-            ones = ((1 << ((W + 1) * S)) - 1) // ((1 << S) - 1)
-            msb = ones << B
-            _SWAR_CACHE[key] = (ones, msb)
-        else:
-            ones, msb = cached
+        full = _SC.get(B)
+        if full is None:
+            full = _SC[B] = ((1 << (65 * S)) - 1) // ((1 << S) - 1)
+        ones = full >> ((64 - W) * S)
     else:
         ones = ((1 << ((W + 1) * S)) - 1) // ((1 << S) - 1)
-        msb = ones << B
-    D = 0
-    for w, v in items:
+    msb = ones << B
+    w0, v0 = items[0]
+    D = v0 * (ones >> (w0 * S))
+    for w, v in items[1:]:
         sh = w * S
         cand = (D >> sh) + v * (ones >> sh)
         ge = ((D | msb) - cand) & msb
@@ -39,301 +25,222 @@ def _swar_cap(items: list[tuple[int, int]], W: int, max_val: int) -> int:
     return D & ((1 << B) - 1)
 
 
-def _swar_val(items: list[tuple[int, int]], W: int, max_val: int) -> int:
-    if max_val <= 0:
-        return 0
+def _swar_val(items, W, mv):
     B = (W + 1).bit_length()
     S = B + 1
-    ones = ((1 << ((max_val + 1) * S)) - 1) // ((1 << S) - 1)
+    ones = ((1 << ((mv + 1) * S)) - 1) // ((1 << S) - 1)
     msb = ones << B
-    D = (W + 1) << (max_val * S)
+    D = (W + 1) << (mv * S)
     for w, v in items:
-        if v > max_val:
-            continue
-        sh = v * S
-        sub = ((D >> sh) | msb) - w * (ones >> sh)
-        ok = sub & msb
-        cand = sub & (ok - (ok >> B))
-        ge = ((D | msb) - cand) & msb
-        D = cand ^ ((D ^ cand) & (ge - (ge >> B)))
-    return max_val - (((D & -D).bit_length() - 1) // S)
+        if v <= mv:
+            sh = v * S
+            sub = ((D >> sh) | msb) - w * (ones >> sh)
+            ok = sub & msb
+            cand = sub & (ok - (ok >> B))
+            ge = ((D | msb) - cand) & msb
+            D = cand ^ ((D ^ cand) & (ge - (ge >> B)))
+    return mv - (((D & -D).bit_length() - 1) // S)
 
 
-def _mitm(items: list[tuple[int, int]], W: int, total_v: int) -> int:
-    S = total_v.bit_length() or 1
+def _mitm(items, W, tv):
+    S = tv.bit_length() or 1
     sh = S + 1
     mask = (1 << S) - 1
     bit_L = 1 << S
     mid = len(items) >> 1
-
     R = [0]
     for w, v in items[:mid]:
         p = (w << sh) | v
         R.extend(list(map(p.__add__, R)))
         R.sort()
-
     L = [(W << sh) | bit_L]
     for w, v in items[mid:]:
         d = v - (w << sh)
         L.extend(list(map(d.__add__, L)))
         L.sort()
-
     R.extend(L)
     R.sort()
-
     best = 0
-    max_rv = -(total_v + 1)
+    mrv = -(tv + 1)
     for x in R:
         if x & bit_L:
-            cand = max_rv + (x & mask)
-            if cand > best:
-                best = cand
+            c = mrv + (x & mask)
+            if c > best:
+                best = c
         else:
             v = x & mask
-            if v > max_rv:
-                max_rv = v
+            if v > mrv:
+                mrv = v
     return best
 
 
-def _dispatch(items: list[tuple[int, int]], W: int, total_v: int, max_v: int) -> int:
-    n = len(items)
-    if n == 1:
-        return items[0][1]
-    if n == 2:
-        v0, v1 = items[0][1], items[1][1]
-        return v0 if v0 >= v1 else v1
-    if n == 3:
-        (w0, v0), (w1, v1), (w2, v2) = items
-        b = v0 if v0 >= v1 else v1
-        if v2 > b:
-            b = v2
-        if w0 + w1 <= W and v0 + v1 > b:
-            b = v0 + v1
-        if w0 + w2 <= W and v0 + v2 > b:
-            b = v0 + v2
-        if w1 + w2 <= W and v1 + v2 > b:
-            b = v1 + v2
-        return b
-
-    cap_bits = n * (W + 1) * (max_v.bit_length() + 1)
-    val_bits = n * (max_v + 1) * ((W + 1).bit_length() + 1)
-    if n <= 30:
-        mitm_cost = (1 << ((n + 1) >> 1)) * 1200
-        if mitm_cost < cap_bits and mitm_cost < val_bits:
-            return _mitm(items, W, total_v)
-    if val_bits < cap_bits:
-        return _swar_val(items, W, max_v)
-    return _swar_cap(items, W, max_v)
-
-
-def _solve(items: list[tuple[int, int]], W: int, total_w: int, total_v: int) -> int:
-    if total_w <= W:
-        return total_v
-    n = len(items)
-    if n <= 3 or (n <= 16 and W <= 64):
-        if n <= 3:
-            return _dispatch(items, W, total_v, total_v)
-        return _swar_cap(items, W, total_v)
-    if n <= 10:
-        return _dispatch(items, W, total_v, total_v)
-
-    keyed = [(-v / w, w, v) for w, v in items]
+def _solve(keyed, W):
+    n = len(keyed)
+    if n <= 2:
+        return keyed[0][2] if n == 1 or keyed[0][2] >= keyed[1][2] else keyed[1][2]
     keyed.sort()
-    w_bar = 0
-    v_bar = 0
-    s = 0
-    while s < n:
-        _, w, v = keyed[s]
-        if w_bar + w <= W:
-            w_bar += w
-            v_bar += v
+    wb = vb = s = 0
+    for _, w, v in keyed:
+        if wb + w <= W:
+            wb += w
+            vb += v
             s += 1
         else:
             break
     if s == n:
-        return v_bar
-
+        return vb
     _, ws_b, vs_b = keyed[s]
-    c = W - w_bar
-
-    # Feasible lower bound L: greedy fill from s+1 plus 1-swap around break item s
-    L = v_bar
-    rem = c
-    for i in range(s + 1, n):
-        _, wi, vi = keyed[i]
+    L = vb
+    rem = W - wb
+    for _, wi, vi in keyed[s + 1:]:
         if wi <= rem:
             rem -= wi
             L += vi
-            if rem == 0:
+            if not rem:
                 break
-    need = ws_b - c
-    lo_k = s - 6 if s > 6 else 0
-    hi_i = s + 20 if s + 20 < n else n
-    for k in range(lo_k, s):
-        _, wk, vk = keyed[k]
-        if wk >= need:
-            rem2 = wk - need
-            cand = v_bar - vk + vs_b
-            for i in range(s + 1, hi_i):
-                _, wi, vi = keyed[i]
-                if wi <= rem2:
-                    rem2 -= wi
-                    cand += vi
-            if cand > L:
-                L = cand
-
-    # Exact integer Lagrangian upper bound immune to float ratio ties
-    Z_num = vs_b * W
-    ds = [0] * n
-    for i, (_, w, v) in enumerate(keyed):
+    Z = vs_b * W
+    ds = []
+    for _, w, v in keyed:
         if v > L:
             L = v
         d = v * ws_b - vs_b * w
-        ds[i] = d
+        ds.append(d)
         if d > 0:
-            Z_num += d
-    U_LP = Z_num // ws_b
-    if L >= U_LP:
+            Z += d
+    U = Z // ws_b
+    if L >= U:
         return L
-
-    thresh = Z_num - (L + 1) * ws_b
-    fixed_w = 0
-    fixed_v = 0
-    core: list[tuple[int, int]] = []
-    core_w = 0
-    core_v = 0
+    th = Z - (L + 1) * ws_b
+    fw = fv = 0
+    core = []
     for d, (_, w, v) in zip(ds, keyed):
-        if d > thresh:
-            fixed_w += w
-            fixed_v += v
-        elif -d <= thresh:
+        if d > th:
+            fw += w
+            fv += v
+        elif -d <= th:
             core.append((w, v))
-            core_w += w
-            core_v += v
-
-    rem_W = W - fixed_w
-    if rem_W < 0:
+    rw = W - fw
+    if rw < 0:
         return L
-    if not core or rem_W == 0:
-        return fixed_v if fixed_v > L else L
-    if core_w > rem_W:
-        ncore: list[tuple[int, int]] = []
-        cw = 0
-        cv = 0
-        for w, v in core:
-            if w <= rem_W:
-                ncore.append((w, v))
-                cw += w
-                cv += v
-        core, core_w, core_v = ncore, cw, cv
+    if fv > L:
+        L = fv
+    if L >= U or rw == 0:
+        return L
+    core = [(w, v) for w, v in core if w <= rw]
     if not core:
-        return fixed_v if fixed_v > L else L
-    if core_w <= rem_W:
-        ans = fixed_v + core_v
-        return ans if ans > L else L
-
-    U_core = U_LP - fixed_v
-    if U_core <= L - fixed_v:
         return L
-    max_v = core_v if core_v < U_core else U_core
-    ans = fixed_v + _dispatch(core, rem_W, core_v, max_v)
-    return ans if ans > L else L
+    cw = sum(w for w, _ in core)
+    cv = sum(v for _, v in core)
+    if cw <= rw:
+        return fv + cv if fv + cv > L else L
+    uc = U - fv
+    mv = cv if cv < uc else uc
+    m = len(core)
+    cb = m * (rw + 1) * (mv.bit_length() + 1)
+    vb_ = m * (mv + 1) * ((rw + 1).bit_length() + 1)
+    if m <= 30 and (1 << ((m + 1) >> 1)) * 1200 < (cb if cb < vb_ else vb_):
+        r = _mitm(core, rw, cv)
+    elif vb_ < cb:
+        r = _swar_val(core, rw, mv)
+    else:
+        r = _swar_cap(core, rw, mv)
+    return fv + r if fv + r > L else L
 
 
-def main() -> None:
-    in_path, out_path = _resolve_paths()
-    with open(in_path, "rb") as f:
-        nums = list(map(int, f.read().split()))
-    T = nums[0]
+def main():
+    if len(sys.argv) == 3:
+        in_p, out_p = sys.argv[1], sys.argv[2]
+    else:
+        nm = next(x for x in os.listdir("/input") if x.endswith(".in"))
+        in_p, out_p = "/input/" + nm, "/output/" + nm[:-3] + ".out"
+    toks = open(in_p, "rb").read().split()
+    T = int(toks[0])
     idx = 1
     out = ["0"] * T
-    solve = _solve
     swar_cap = _swar_cap
-
+    solve = _solve
     for t in range(T):
-        N = nums[idx]
-        W = nums[idx + 1]
+        N = int(toks[idx])
+        wtok = toks[idx + 1]
+        W = int(wtok)
         idx += 2
-        if N == 0 or W <= 0:
-            idx += 2 * N
-            continue
         end = idx + 2 * N
-        if N <= 16 and W <= 64:
-            items: list[tuple[int, int]] = []
-            tw = 0
-            tv = 0
-            for p in range(idx, end, 2):
-                w = nums[p]
-                v = nums[p + 1]
-                if w <= W and v:
-                    items.append((w, v))
-                    tw += w
-                    tv += v
+        if not N or W <= 0:
             idx = end
-            if not items:
-                continue
-            if tw <= W:
-                out[t] = str(tv)
-                continue
-            n = len(items)
-            if n == 1:
-                out[t] = str(items[0][1])
-            elif n == 2:
-                v0, v1 = items[0][1], items[1][1]
-                out[t] = str(v0 if v0 >= v1 else v1)
-            else:
-                out[t] = str(swar_cap(items, W, tv))
             continue
-
-        ws = nums[idx:end:2]
-        vs = nums[idx + 1:end:2]
-        idx = end
-        sum_w = sum(ws)
-        if sum_w <= W:
-            out[t] = str(sum(vs))
-            continue
-
-        if W <= 128 and N > 256:
-            buckets: list[list[int]] = [[] for _ in range(W + 1)]
-            for w, v in zip(ws, vs):
-                if w <= W and v:
-                    buckets[w].append(v)
+        if N <= 16 and W <= 64:
             items = []
-            tw = 0
-            tv = 0
+            tw = tv = 0
+            for p in range(idx, end, 2):
+                w = int(toks[p])
+                if w <= W:
+                    v = int(toks[p + 1])
+                    if v:
+                        items.append((w, v))
+                        tw += w
+                        tv += v
+            idx = end
+            if items:
+                out[t] = str(tv if tw <= W else swar_cap(items, W, tv))
+            continue
+        if W >= N * 1000000000000:
+            # spec guarantees 1 <= weight <= 10^12
+            out[t] = str(sum(map(int, toks[idx + 1:end:2])))
+            idx = end
+            continue
+        if W <= 128 and N > 256:
+            bks = [[] for _ in range(W + 1)]
+            for w, v in zip(map(int, toks[idx:end:2]), map(int, toks[idx + 1:end:2])):
+                if w <= W and v:
+                    bks[w].append(v)
+            idx = end
+            keyed = []
             for w in range(1, W + 1):
-                b = buckets[w]
+                b = bks[w]
                 if b:
                     cap = W // w
                     if len(b) > cap:
                         b.sort(reverse=True)
                         b = b[:cap]
-                    for v in b:
-                        items.append((w, v))
-                        tw += w
-                        tv += v
-            if items:
-                out[t] = str(solve(items, W, tw, tv))
+                    keyed.extend((-v / w, w, v) for v in b)
+            if keyed:
+                out[t] = str(solve(keyed, W))
             continue
-
-        items = [(w, v) for w, v in zip(ws, vs) if w <= W and v]
-        if len(items) == N:
-            out[t] = str(solve(items, W, sum_w, sum(vs)))
-        elif items:
-            tw, tv = map(sum, zip(*items))
-            out[t] = str(solve(items, W, tw, tv))
-
-    data = ("\n".join(out) + "\n").encode("ascii")
-    try:
-        with open(out_path, "wb") as f:
-            f.write(data)
-    except FileNotFoundError:
-        out_dir = os.path.dirname(out_path)
-        if out_dir:
-            os.makedirs(out_dir, exist_ok=True)
-        with open(out_path, "wb") as f:
-            f.write(data)
+        if N >= 1000 and len(wtok) <= 10:
+            lw = len(wtok)
+            keyed = []
+            tw = tv = 0
+            for wt, vt in zip(toks[idx:end:2], toks[idx + 1:end:2]):
+                l = len(wt)
+                if (l < lw or (l == lw and wt <= wtok)) and vt != b"0":
+                    w = int(wt)
+                    v = int(vt)
+                    keyed.append((-v / w, w, v))
+                    tw += w
+                    tv += v
+            idx = end
+            if keyed:
+                out[t] = str(tv if tw <= W else solve(keyed, W))
+            continue
+        ws = list(map(int, toks[idx:end:2]))
+        iv = idx + 1
+        idx = end
+        if sum(ws) <= W:
+            out[t] = str(sum(map(int, toks[iv:end:2])))
+            continue
+        keyed = []
+        tw = tv = 0
+        for w, v in zip(ws, map(int, toks[iv:end:2])):
+            if w <= W and v:
+                keyed.append((-v / w, w, v))
+                tw += w
+                tv += v
+        if keyed:
+            out[t] = str(tv if tw <= W else solve(keyed, W))
+    with open(out_p, "wb") as f:
+        f.write(("\n".join(out) + "\n").encode("ascii"))
 
 
 if __name__ == "__main__":
     main()
+    os._exit(0)
